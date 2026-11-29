@@ -76,7 +76,6 @@ local function rotateToCamera()
     local flat = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
     if flat.Magnitude < 0.001 then return end
 
-    -- Only update if the camera look direction has meaningfully changed
     local newCFrame = CFrame.new(rootPart.Position, rootPart.Position + flat.Unit)
     if State.lastRootCFrame and newCFrame:FuzzyEq(State.lastRootCFrame, 0.0001) then return end
     State.lastRootCFrame = newCFrame
@@ -88,6 +87,7 @@ local function resetState()
     local humanoid, _ = getCharacter()
     if humanoid then
         humanoid.CameraOffset = CONFIG.CameraOffset.Disabled
+        humanoid.AutoRotate   = true -- [FIX 1] Restore auto-rotation on reset
     end
     disconnectRender()
     State.enabled          = false
@@ -105,8 +105,14 @@ local function setShiftLock(enabled)
     local humanoid, _ = getCharacter()
     if not humanoid then
         State.debounce = false
-        -- Revert the toggle since we couldn't apply it
-        State.enabled = not enabled
+        State.enabled = false
+        return
+    end
+
+    -- [FIX 2] Block shift lock if catalog is open or player is typing
+    if enabled and (LocalPlayer:GetAttribute("CatalogOpen") == true or UserInputService:GetFocusedTextBox()) then
+        State.debounce = false
+        State.enabled = false
         return
     end
 
@@ -125,9 +131,10 @@ local function setShiftLock(enabled)
     playSound("ShiftLockSound")
 
     if enabled then
-        State.enabled                  = true   -- FIX: was missing
+        State.enabled                  = true
         State.cameraLocked             = true
-        State.lastRootCFrame           = nil    -- Force rotation on first frame
+        State.lastRootCFrame           = nil
+        humanoid.AutoRotate            = false -- [FIX 1] Disable auto-rotate so physics don't fight camera
         UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
         UserInputService.MouseIcon     = CONFIG.Icons.Locked
         tweenOffset(humanoid, CONFIG.CameraOffset.Enabled)
@@ -135,6 +142,7 @@ local function setShiftLock(enabled)
     else
         State.enabled                  = false
         State.cameraLocked             = false
+        humanoid.AutoRotate            = true  -- [FIX 1] Re-enable standard character turning
         UserInputService.MouseBehavior = Enum.MouseBehavior.Default
         UserInputService.MouseIcon     = CONFIG.Icons.Default
         tweenOffset(humanoid, CONFIG.CameraOffset.Disabled)
@@ -151,9 +159,23 @@ LocalPlayer.CharacterAdded:Connect(resetState)
 LocalPlayer.CharacterRemoving:Connect(resetState)
 script.Destroying:Connect(resetState)
 
+-- [FIX 2] Auto-release cursor if the user focuses on any search bar
+UserInputService.TextBoxFocused:Connect(function()
+    if State.enabled then
+        setShiftLock(false)
+    end
+end)
+
+-- [FIX 2] Auto-release cursor when your catalog UI opens
+LocalPlayer:GetAttributeChangedSignal("CatalogOpen"):Connect(function()
+    if LocalPlayer:GetAttribute("CatalogOpen") == true and State.enabled then
+        setShiftLock(false)
+    end
+end)
+
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed then return end
     if input.KeyCode ~= CONFIG.ToggleKey then return end
-    State.enabled = not State.enabled
-    setShiftLock(State.enabled)
+    if LocalPlayer:GetAttribute("CatalogOpen") == true then return end
+    setShiftLock(not State.enabled)
 end)
