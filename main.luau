@@ -2367,4 +2367,549 @@ function robotsBlocksAll(text) {
       lastWasAgent = true; continue;
     }
     lastWasAgent = false;
-    if (inStarGroup && k
+    if (inStarGroup && key === "disallow" && value === "/") blocked = true;
+  }
+  return blocked;
+}
+
+async function runAudit(nowMs, allowance) {
+  let calls = 0;
+  const probe  = (url, init = {}) => {
+    calls++;
+    return fetchWithTimeout(
+      url, { headers: { "user-agent": "iodef-relay-worker-audit" }, ...init }, CHECK_TIMEOUT_MS,
+    );
+  };
+  const finish = (errors, warnings, info, extra = {}) => ({
+    at: nowMs, calls,
+    score: Math.max(0, 100 - 20 * errors.length - 5 * warnings.length),
+    errors:   errors.slice(0, 10).map((t) => clip(t, 200)),
+    warnings: warnings.slice(0, 10).map((t) => clip(t, 200)),
+    info:     info.slice(0, 10).map((t) => clip(t, 200)),
+    ...extra,
+  });
+
+  const errors = [], warnings = [], info = [];
+  const response = await probe(SITE_URL, { redirect: "follow" });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return finish([`Home page returned HTTP ${response.status}`], [], []);
+  }
+  const html = await readPrefix(response, AUDIT_PAGE_BYTES);
+  if (!/html/i.test(response.headers.get("content-type") ?? ""))
+    errors.push("Home page not served as HTML");
+
+  const analysis = analyzeHtml(html);
+  errors.push(...analysis.errors);
+  warnings.push(...analysis.warnings);
+  info.push(...analysis.info);
+
+  const missing = SECURITY_HEADERS.filter(([key]) => !response.headers.has(key)).map(([, label]) => label);
+  if (!response.headers.has("x-frame-options") &&
+      !/frame-ancestors/i.test(response.headers.get("content-security-policy") ?? ""))
+    missing.push("clickjacking protection (X-Frame-Options or CSP frame-ancestors)");
+  if (missing.length > 0) info.push(`Missing security headers: ${missing.join(", ")}`);
+
+  const hsts = response.headers.get("strict-transport-security") ?? "";
+  if (hsts) {
+    if (!/preload/i.test(hsts))        info.push("HSTS missing preload directive");
+    if (!/includeSubDomains/i.test(hsts)) info.push("HSTS missing includeSubDomains directive");
+  }
+
+  if (calls < allowance) {
+    try {
+      const r = await probe(`http://${DOMAIN}/`, { redirect: "manual" });
+      await r.body?.cancel().catch(() => {});
+      const loc = r.headers.get("location") ?? "";
+      if (!(r.status >= 300 && r.status < 400 && /^https:\/\//i.test(loc)))
+        errors.push(`http://${DOMAIN}/ does not redirect to HTTPS (HTTP ${r.status})`);
+    } catch { warnings.push("Could not test http→https redirect"); }
+  }
+
+  if (calls < allowance) {
+    try {
+      const r = await probe(`https://www.${DOMAIN}/`, { redirect: "manual" });
+      await r.body?.cancel().catch(() => {});
+      const loc = r.headers.get("location") ?? "";
+      if (!r.ok && r.status >= 400) warnings.push(`www.${DOMAIN} not reachable (HTTP ${r.status})`);
+      else if (r.status >= 300 && r.status < 400 && !loc.startsWith(SITE_URL) &&
+               !loc.startsWith(`https://${DOMAIN}`))
+        info.push(`www.${DOMAIN} redirects away from apex (${loc.split("?")[0].slice(0, 60)})`);
+    } catch { info.push(`Could not reach www.${DOMAIN}`); }
+  }
+
+  for (const [path, label] of [["/robots.txt", "robots.txt"], ["/sitemap.xml", "sitemap.xml"]]) {
+    if (calls >= allowance) break;
+    try {
+      const file = await probe(new URL(path, SITE_URL).href, { redirect: "follow" });
+      if (file.status === 200 && path === "/robots.txt") {
+        if (robotsBlocksAll(await readPrefix(file, 20_000)))
+          errors.push("robots.txt blocks the whole site (Disallow: /)");
+      } else { await file.body?.cancel().catch(() => {}); }
+      if (file.status !== 200) info.push(`No ${label} (HTTP ${file.status})`);
+    } catch { info.push(`Could not fetch ${label}`); }
+  }
+
+  const links   = internalLinks(html);
+  const toCheck = links.slice(0, Math.max(0, Math.min(AUDIT_MAX_LINKS, Math.floor((allowance - calls) / 2))));
+  const broken  = [];
+  await Promise.all(toCheck.map(async (path) => {
+    let problem = "unreachable";
+    for (const method of ["HEAD", "GET"]) {
+      try {
+        const r = await probe(new URL(path, SITE_URL).href, { method, redirect: "follow" });
+        await r.body?.cancel().catch(() => {});
+        if (r.status < 400) { problem = null; break; }
+        problem = `HTTP ${r.status}`;
+      } catch { problem = "unreachable"; }
+    }
+    if (problem) broken.push(`${path} (${problem})`);
+  }));
+  if (broken.length > 0)
+    errors.push(`Broken link${broken.length === 1 ? "" : "s"}: ${broken.slice(0, 5).join(", ")}`);
+
+  return finish(errors, warnings, info, { linksChecked: toCheck.length, linksTotal: links.length });
+}
+
+const auditResult = (audit, ran) => ({
+  ok:      audit.errors.length === 0,
+  detail:  audit.errors.length > 0 ? clip(audit.errors.slice(0, 2).join("; "), 400) : `score ${audit.score}`,
+  carried: !ran,
+});
+
+// Check registry
+const CHECKS = [
+  { id: "site",     label: "Website (HTTPS)",         severity: "critical",
+    run: (ctx) => checkSite(ctx.env) },
+  { id: "apex",     label: "Apex address records",    severity: "critical",   run: checkApex },
+  { id: "mx",       label: "MX records",              severity: "warning",    run: checkMx },
+  { id: "spf",      label: "SPF (follows includes)",  severity: "warning",    run: checkSpfRecord },
+  { id: "dmarc",    label: "DMARC record",            severity: "warning",    run: checkDmarc },
+  { id: "dkim",     label: "DKIM records",            severity: "advisory",   advisory: true, run: checkDkim },
+  { id: "caa",      label: "CAA records",             severity: "advisory",   advisory: true, run: checkCaa },
+  { id: "cname",    label: "CNAME targets",           severity: "warning",    run: checkCnames },
+  { id: "takeover", label: "Subdomain takeover risk", severity: "critical",   run: checkTakeover },
+  { id: "cert",     label: "Certificate expiry",      severity: "critical",   run: checkCert },
+  // Derived / async checks
+  { id: "certsoon", label: "Certificate early warning", severity: "warning",  derived: true, advisory: true },
+  { id: "pages",    label: "GitHub Pages",            severity: "advisory",   derived: true, advisory: true, enabled: githubEnabled },
+  { id: "mtasts",   label: "MTA-STS policy",          severity: "advisory",   derived: true, advisory: true },
+  { id: "dnssec",   label: "DNSSEC",                  severity: "advisory",   derived: true, advisory: true },
+
+  { id: "latency",  label: "Response-time trend",     severity: "advisory",   derived: true, advisory: true },
+  { id: "content",  label: "Page content drift",      severity: "warning",    derived: true, advisory: true, enabled: contentWatchEnabled },
+  { id: "audit",    label: "Site audit",              severity: "advisory",   derived: true, reportOnly: true, enabled: auditEnabled },
+  // New checks
+  { id: "bimi",     label: "BIMI record",             severity: "advisory",   derived: true, advisory: true },
+  { id: "tlsa",     label: "TLSA / DANE",             severity: "advisory",   derived: true, advisory: true },
+  { id: "ipv6",     label: "IPv6 reachability",       severity: "advisory",   derived: true, advisory: true },
+  { id: "tlsver",   label: "TLS enforcement",         severity: "warning",    derived: true },
+  { id: "ds",       label: "DNSSEC DS record",        severity: "advisory",   derived: true, advisory: true },
+];
+
+async function runCheck(check, ctx) {
+  try { return await check.run(ctx); }
+  catch (err) { return failure(err, "Check crashed"); }
+}
+
+const EMPTY_CHECK_STATE = { fails: 0, since: null, alertedAt: null };
+
+//  Severity-aware evaluate 
+function evaluateCheck(prev, result, nowMs, threshold, remMs = DEFAULT_REMINDER_INTERVAL_MS, severity = "warning") {
+  if (result.skipped || result.carried) return { next: prev, event: null };
+  if (result.ok) return { next: EMPTY_CHECK_STATE, event: prev.alertedAt === null ? null : "recovered" };
+
+  const fails = Math.min(prev.fails + 1, threshold);
+  const since = prev.since ?? nowMs;
+
+  if (fails < threshold) return { next: { fails, since, alertedAt: prev.alertedAt }, event: null };
+  if (prev.alertedAt === null) return { next: { fails, since, alertedAt: nowMs }, event: "down" };
+
+  // Use per-severity cooldown for reminder frequency
+  const cooldown = SEVERITY_COOLDOWN[severity] ?? remMs;
+  const effectiveRem = severity === "critical" ? remMs : Math.max(remMs, cooldown);
+  if (nowMs - prev.alertedAt >= effectiveRem)
+    return { next: { fails, since, alertedAt: nowMs }, event: "reminder" };
+  return { next: { fails, since, alertedAt: prev.alertedAt }, event: null };
+}
+
+async function loadState(kv) {
+  const empty = { checks: {}, lastHeartbeatAt: null };
+  if (!kv) return { stateful: false, firstRun: false, state: empty };
+  try {
+    const saved = await kv.get(STATE_KEY, "json");
+    return { stateful: true, firstRun: saved === null, state: saved ?? empty };
+  } catch (err) {
+    console.error("KV read failed, running without state:", err);
+    return { stateful: false, firstRun: false, state: empty };
+  }
+}
+
+function buildEventEmbed({ check, result, prev, next, event }) {
+  if (event === "recovered") {
+    return embed({
+      title: ` Recovered: ${check.label}`,
+      color: COLORS.recovered,
+      fields: [{ name: "Was failing since", value: prev.since ? relativeTime(prev.since) : "unknown" }],
+    });
+  }
+  const advisory = Boolean(check.advisory);
+  const severity = check.severity ?? (advisory ? "advisory" : "warning");
+  const icon  = severity === "critical" ? "" : severity === "warning" ? "" : "";
+  const verb  = event === "reminder" ? "Still failing" : advisory ? "Advisory" : "Check failing";
+  return embed({
+    title: `${icon} ${verb}: ${check.label}`,
+    color: event === "reminder" ? COLORS.reminder
+         : severity === "critical" ? COLORS.critical
+         : advisory ? COLORS.advisory : COLORS.warning,
+    fields: [
+      { name: "Reason",        value: result.detail ?? "Unknown" },
+      { name: "Failing since", value: relativeTime(next.since), inline: true },
+      { name: "Severity",      value: severity,                  inline: true },
+    ],
+  });
+}
+
+function describeResult(result) {
+  if (result.skipped) return `skip: ${result.detail}`;
+  if (!result.ok)     return `fail: ${result.detail ?? "Failing"}`;
+  const parts = [result.detail, result.ms != null ? `${result.ms} ms` : null].filter(Boolean);
+  return `ok${parts.length > 0 ? ` (${parts.join(", ")})` : ""}`;
+}
+
+function buildHeartbeatEmbed({ title, evaluated, discovery, resolver, insights, nowMs, inMaintenance }) {
+  const fields = evaluated.map(({ check, result }) => ({
+    name: check.label, value: describeResult(result), inline: true,
+  }));
+  if (inMaintenance) fields.push({ name: "Maintenance mode", value: "down/reminder alerts silenced", inline: true });
+
+  const mailRecord = discovery.records.get(MAIL_DOMAIN);
+  if (mailRecord) {
+    const mx  = mailRecord.values.MX ?? [];
+    const txt = mailRecord.values.TXT ?? [];
+    fields.push({
+      name: "Mail domain",
+      value: [mx.length ? `${mx.length} MX` : "no MX", txt.some(isSpf) ? "SPF ok" : "no SPF"].join(", "),
+      inline: true,
+    });
+  }
+  if (insights) fields.push(...insightFields(insights, nowMs));
+
+  const lines = buildInventoryLines(discovery.records);
+  packLines(lines, 900).forEach((value, index) => {
+    fields.push({
+      name: index === 0 ? `Records discovered (${lines.length} names)` : "Records (continued)",
+      value,
+    });
+  });
+  if (discovery.skippedNames.length > 0) {
+    fields.push({
+      name: "Skipped (DNS budget)",
+      value: `${discovery.skippedNames.map(shortName).join(", ")}\nSet PAID=true env var or upgrade to Workers paid plan for a larger budget.`,
+    });
+  }
+  fields.push({ name: "DNS lookups", value: `${resolver.used()} / ${resolver.budget}`, inline: true });
+  return embed({ title, color: COLORS.heartbeat, fields });
+}
+
+function reportIntervalMs(env) {
+  const days = Number(env.REPORT_EVERY_DAYS);
+  return Number.isFinite(days) && days >= 1 ? days * DAY_MS : HEARTBEAT_INTERVAL_MS;
+}
+
+function failuresBeforeAlert(env) {
+  const value = Math.floor(Number(env.FAILURES_BEFORE_ALERT));
+  return Number.isFinite(value) && value >= 1 ? value : DEFAULT_FAILURES_BEFORE_ALERT;
+}
+
+const fastSiteEnabled = (env) => String(env.FAST_SITE_CHECK ?? "").toLowerCase() === "true";
+
+// Main monitor run
+async function runMonitor(env, now) {
+  const nowMs = now.getTime();
+  const { stateful, firstRun, state } = await loadState(env.STATE);
+  const threshold    = stateful ? failuresBeforeAlert(env) : 1;
+  const fastOwnsSite = stateful && fastSiteEnabled(env);
+  const { subCap: cap, dnsCap } = resolveBudgets(env);
+  const remMs = reminderIntervalMs(env);
+
+  let inMaintenance = false;
+  if (stateful) {
+    try { inMaintenance = Boolean(await env.STATE.get(MAINTENANCE_KEY)); } catch {}
+  }
+
+  const resolver = createResolver(dnsCap);
+  const ct = await refreshCt(stateful ? state.ct : undefined, nowMs);
+
+  const freshCt = Boolean(ct) && ct.fetchedAt === nowMs;
+  const discovery = await discover(resolver, buildSeedNames(env, state, ct), freshCt ? ct.names : []);
+  if (freshCt) {
+    const hasAddress = (record) =>
+      ["A", "AAAA", "CNAME"].some((type) => (record?.values[type]?.length ?? 0) > 0);
+    ct.live = ct.names.filter((name) =>
+      hasAddress(discovery.records.get(name)) || discovery.skippedNames.includes(name));
+  }
+
+  const github = githubEnabled(env) && cap - resolver.used() - RESERVED_SUBREQUESTS >= 5
+    ? await githubStatus(env, state.gh, nowMs) : null;
+
+  const ghCertAt = github?.summary?.certExpires ?? state.gh?.certExpires ?? null;
+  const apexValues = discovery.records.get(DOMAIN)?.values ?? {};
+  const directToGithub = [...(apexValues.A ?? []), ...(apexValues.AAAA ?? [])]
+    .some((addr) => GITHUB_PAGES_ADDRESS.test(addr));
+  const certNotAfter = ghCertAt ?? ct?.notAfter ?? null;
+  const certTrusted  = certNotAfter != null && (Boolean(ghCertAt) || directToGithub);
+
+  const ctx = {
+    env, resolver, records: discovery.records, skippedNames: discovery.skippedNames,
+    ct, certNotAfter, certTrusted, nowMs, state,
+  };
+
+  // Run all non-derived checks in parallel (perf win)
+  const coreChecks = CHECKS.filter((c) => !c.derived);
+  const coreResults = await Promise.all(
+    coreChecks.map(async (check) => [check.id, await runCheck(check, ctx)]),
+  );
+  const byId = new Map(coreResults);
+
+  // Derived checks (sequential — depend on core results / budget)
+  const site = byId.get("site");
+  if (certTrusted) byId.set("certsoon", checkCertSoon(ctx));
+  if (githubEnabled(env))
+    byId.set("pages", github ? pagesResult(github) : skipped("skipped: no outbound calls left"));
+  byId.set("latency", checkLatencyTrend(state.perf ?? [], nowMs));
+
+  let extraDerivedCalls = 0;
+  const spareOf = () => cap - resolver.used() - RESERVED_SUBREQUESTS - (github?.calls ?? 0) - extraDerivedCalls;
+
+  // MTA-STS
+  {
+    const basic = mtaStsBasicResult(ctx);
+    if (basic._needsPolicyFetch && spareOf() >= 1) {
+      const policy = await fetchMtaStsPolicy();
+      extraDerivedCalls++;
+      const mode  = policy.mode ?? "unknown";
+      byId.set("mtasts", policy.error
+        ? { ok: false, detail: `TXT ok but policy file fetch failed: ${policy.error}` }
+        : { ok: mode === "enforce", detail: `mode=${mode}${mode !== "enforce" ? " (set mode: enforce for active protection)" : ""}` });
+    } else { byId.set("mtasts", basic); }
+  }
+
+  // DNSSEC
+  if (spareOf() >= 2) {
+    byId.set("dnssec", await checkDnssecDirect()); extraDerivedCalls += 2;
+  } else { byId.set("dnssec", skipped("skipped: outbound call budget full")); }
+
+  // DNSSEC DS
+  if (spareOf() >= 1) {
+    byId.set("ds", await checkDs(ctx)); extraDerivedCalls++;
+  } else { byId.set("ds", skipped("skipped: outbound call budget full")); }
+
+  // TLS enforcement probe
+  if (spareOf() >= 1) {
+    byId.set("tlsver", await checkTlsVersion(ctx)); extraDerivedCalls++;
+  } else { byId.set("tlsver", skipped("skipped: outbound call budget full")); }
+
+  // BIMI
+  if (spareOf() >= 1) {
+    byId.set("bimi", await checkBimi(ctx)); extraDerivedCalls++;
+  } else { byId.set("bimi", skipped("skipped: outbound call budget full")); }
+
+  // TLSA/DANE
+  if (spareOf() >= 1) {
+    byId.set("tlsa", await checkTlsa(ctx)); extraDerivedCalls++;
+  } else { byId.set("tlsa", skipped("skipped: outbound call budget full")); }
+
+  // IPv6
+  if (spareOf() >= 1) {
+    byId.set("ipv6", await checkIpv6(ctx)); extraDerivedCalls++;
+  } else { byId.set("ipv6", skipped("skipped: outbound call budget full")); }
+
+  // Audit
+  let audit = state.audit ?? null, auditRan = false, auditStarved = false;
+  if (auditEnabled(env) && site.ok && (!audit || nowMs - audit.at >= AUDIT_INTERVAL_MS)) {
+    if (spareOf() < AUDIT_MIN_CALLS) auditStarved = true;
+    else {
+      try { audit = await runAudit(nowMs, spareOf()); auditRan = true; }
+      catch (err) { console.error("Site audit failed:", err); }
+    }
+  }
+  if (auditEnabled(env)) {
+    byId.set("audit", audit ? auditResult(audit, auditRan)
+      : skipped(auditStarved
+        ? "skipped: not enough outbound-call budget"
+        : "skipped: waiting for first daily audit"));
+  }
+
+  // Content drift
+  if (contentWatchEnabled(env) && site.ok && spareOf() >= 1) {
+    let storedHash = null;
+    try { storedHash = await env.STATE?.get(CONTENT_HASH_KEY); } catch {}
+    const result = await checkContentDrift(storedHash);
+    byId.set("content", result);
+    if (result.newHash && result.newHash !== storedHash) {
+      try { await env.STATE?.put(CONTENT_HASH_KEY, result.newHash, { expirationTtl: 90 * 24 * 60 * 60 }); }
+      catch (err) { console.error("Content hash KV write failed:", err); }
+    }
+  }
+
+  // Deduplicate CHECKS registry (remove duplicate 'ds' id if present)
+  const seenIds = new Set();
+  const uniqueChecks = CHECKS.filter((c) => {
+    if (seenIds.has(c.id)) return false;
+    seenIds.add(c.id); return true;
+  });
+
+  const evaluated = uniqueChecks.filter((check) =>
+    (!check.enabled || check.enabled(env)) && (!check.derived || byId.has(check.id))
+  ).map((check) => {
+    const result = byId.get(check.id) ?? skipped("skipped");
+    const prev   = state.checks[check.id] ?? EMPTY_CHECK_STATE;
+    if ((fastOwnsSite && check.id === "site") || check.reportOnly)
+      return { check, result, prev, next: prev, event: null };
+    return {
+      check, result, prev,
+      ...evaluateCheck(prev, result, nowMs, threshold, remMs, check.severity ?? "warning"),
+    };
+  });
+
+  const drift = stateful
+    ? evaluateDrift(state, snapshotOf(discovery.records), threshold, parseIgnore(env))
+    : { baselining: false, records: undefined, pending: undefined, changes: [] };
+
+  const nextPerf = site.skipped ? (state.perf ?? []) : addPerfSample(state.perf, nowMs, site);
+  const nextGh   = github && !github.error ? github.summary : (state.gh ?? null);
+  const startedAt = state.startedAt ?? nowMs;
+
+  const heartbeatDue = stateful &&
+    (drift.baselining || state.lastHeartbeatAt === null ||
+     nowMs - state.lastHeartbeatAt >= reportIntervalMs(env));
+  const heartbeatTitle = firstRun ? " Monitor started"
+    : drift.baselining ? " DNS baseline recorded" : " Status report";
+
+  let insights = null;
+  if (heartbeatDue) {
+    const incidents = (await readIncidents(env.STATE)) ?? [];
+    insights = buildInsights({ perf: nextPerf, startedAt, ct, gh: nextGh, audit }, incidents, nowMs);
+  }
+
+  //  Alert digest: group events into one embed when >3 fire at once 
+  const alertEvents = evaluated.filter(
+    (e) => e.event && !(inMaintenance && (e.event === "down" || e.event === "reminder")),
+  );
+  const alertEmbeds = alertEvents.length > 3
+    ? [buildDigestEmbed(alertEvents)]
+    : alertEvents.map(buildEventEmbed);
+
+  const embeds = [
+    ...alertEmbeds,
+    ...drift.changes.map(buildChangeEmbed),
+    ...(github?.notes?.length > 0
+      ? [embed({ title: " Auto-fix", color: COLORS.change,
+          fields: [{ name: "Action taken", value: github.notes.join("\n") }] })]
+      : []),
+    ...(heartbeatDue
+      ? [buildHeartbeatEmbed({ title: heartbeatTitle, evaluated, discovery, resolver, insights, nowMs, inMaintenance })]
+      : []),
+  ];
+
+  const riskyDrift = drift.changes.some((c) => RISKY_TYPES.has(c.key.split("|")[1]));
+  const mention    = evaluated.some(needsMention) || riskyDrift ? mentionIdOf(env) : null;
+  const delivered  = embeds.length === 0 || (await postEmbeds(env.DISCORD_WEBHOOK_URL, embeds, mention));
+
+  const failingIds = evaluated.filter((e) => !e.result.ok).map((e) => e.check.id);
+  console.log(JSON.stringify({
+    run: "full", dns: resolver.used(), github: github?.calls ?? 0,
+    extraCalls: extraDerivedCalls, audit: auditRan,
+    maintenance: inMaintenance, failing: failingIds,
+    changes: drift.changes.length, delivered,
+  }));
+
+  if (!stateful) return;
+
+  const siteEval = evaluated.find((e) => e.check.id === "site");
+  if (delivered && !fastOwnsSite && siteEval?.event)
+    await recordIncident(env.STATE, siteEval.event, siteEval.prev, siteEval.next, nowMs);
+
+  const keepOldDrift = !delivered && (drift.changes.length > 0 || drift.baselining);
+  const nextState = {
+    checks: Object.fromEntries(evaluated.map((e) => {
+      const silenced = inMaintenance && (e.event === "down" || e.event === "reminder");
+      return [e.check.id, (delivered || !e.event) && !silenced ? e.next : e.prev];
+    })),
+    lastHeartbeatAt: heartbeatDue && delivered ? nowMs : state.lastHeartbeatAt,
+    records: keepOldDrift ? state.records : drift.records,
+    pending: keepOldDrift ? state.pending : drift.pending,
+    ct: ct ?? null, perf: nextPerf, audit, gh: nextGh, startedAt,
+  };
+
+  const nextJson = JSON.stringify(nextState);
+  if (nextJson !== JSON.stringify(state)) await env.STATE.put(STATE_KEY, nextJson);
+}
+
+// Fast site check (*/5 cron)
+let fastMemo = null;
+
+async function runFastSiteCheck(env, now) {
+  if (!env.STATE) return;
+  const check = CHECKS.find((item) => item.id === "site");
+  let prev = fastMemo;
+  if (!prev) {
+    try { prev = (await env.STATE.get(FAST_STATE_KEY, "json")) ?? EMPTY_CHECK_STATE; }
+    catch (err) { console.error("Fast check KV read failed:", err); return; }
+  }
+  const result        = await checkSite(env, false);
+  const { next, event } = evaluateCheck(prev, result, now.getTime(), FAST_FAILURES_BEFORE_ALERT, DEFAULT_REMINDER_INTERVAL_MS, "critical");
+  if (event) {
+    const mention = needsMention({ check, event }) ? mentionIdOf(env) : null;
+    const sent    = await postEmbeds(env.DISCORD_WEBHOOK_URL,
+      [buildEventEmbed({ check, result, prev, next, event })], mention);
+    if (!sent) return;
+    await recordIncident(env.STATE, event, prev, next, now.getTime());
+  }
+  if (!sameState(next, prev)) await env.STATE.put(FAST_STATE_KEY, JSON.stringify(next));
+  fastMemo = next;
+  console.log(JSON.stringify({ run: "fast", ok: result.ok, event: event ?? null }));
+}
+
+async function pingHeartbeat(env) {
+  if (!env.HEARTBEAT_PING_URL) return;
+  try {
+    const r = await fetchWithTimeout(env.HEARTBEAT_PING_URL, { method: "GET" }, PING_TIMEOUT_MS);
+    await r.body?.cancel().catch(() => {});
+  } catch (err) { console.error("Heartbeat ping failed:", err); }
+}
+
+async function handleScheduled(event, env) {
+  if (!env.DISCORD_WEBHOOK_URL) {
+    console.error("DISCORD_WEBHOOK_URL not set; skipping run.");
+    return;
+  }
+  if (event?.cron === String(env.FAST_CRON ?? FAST_CRON)) {
+    if (!fastSiteEnabled(env)) return;
+    try { await runFastSiteCheck(env, new Date()); }
+    catch (err) { console.error("Fast site check failed:", err); }
+    return;
+  }
+  try {
+    await runMonitor(env, new Date());
+    await pingHeartbeat(env);
+  } catch (err) {
+    console.error("Monitor run failed:", err);
+    await postToDiscord(env.DISCORD_WEBHOOK_URL, discordPayload([embed({
+      title: " Monitor error", color: COLORS.error,
+      fields: [{ name: "Error", value: String(err?.message ?? err) }],
+    })]));
+  }
+}
+
+// Worker entry point
+export default {
+  fetch(request, env, ctx) {
+    request._ctx = ctx;
+    return handleRequest(request, env);
+  },
+  scheduled: (event, env, ctx) => {
+    ctx.waitUntil(handleScheduled(event, env));
+  },
+};
